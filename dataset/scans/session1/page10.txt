@@ -12,8 +12,7 @@ babes
 frames
 viagra
 certainly
-indeed
-newspaper
+SKIP
 toy
 circuit
 layer

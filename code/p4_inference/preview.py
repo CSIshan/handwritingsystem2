@@ -109,7 +109,7 @@ def preview_words(
         strokes = engine.generate(word, temperature=temperature)
         path_d  = _strokes_to_path(strokes, x_cursor, baseline_y)
         if path_d:
-            paths.append((path_d, baseline_y))
+            paths.append((path_d, baseline_y, x_cursor))
             labels.append(word)
 
         # Advance cursor by word width + gap
@@ -150,15 +150,23 @@ def _build_svg(
         f'font-size="12" fill="#888">{title}</text>'
     )
 
-    # Baseline guides and paths
-    for i, (path_d, y_off) in enumerate(paths):
-        # Baseline guide
-        lines.append(
-            f'  <line x1="{MARGIN//2}" y1="{y_off}" '
-            f'x2="{w - MARGIN//2}" y2="{y_off}" '
-            f'stroke="{BASELINE_COLOR}" stroke-width="1" '
-            f'stroke-dasharray="4,4"/>'
-        )
+    # Baseline guides and paths (deduplicate horizontal baseline lines per row)
+    drawn_baselines = set()
+    for i, item in enumerate(paths):
+        if len(item) == 3:
+            path_d, y_off, label_x = item
+        else:
+            path_d, y_off = item
+            label_x = MARGIN
+
+        if y_off not in drawn_baselines:
+            drawn_baselines.add(y_off)
+            lines.append(
+                f'  <line x1="{MARGIN//2}" y1="{y_off}" '
+                f'x2="{w - MARGIN//2}" y2="{y_off}" '
+                f'stroke="{BASELINE_COLOR}" stroke-width="1" '
+                f'stroke-dasharray="4,4"/>'
+            )
 
         # Stroke path
         lines.append(
@@ -167,10 +175,10 @@ def _build_svg(
             f'fill="none" stroke-linecap="round" stroke-linejoin="round"/>'
         )
 
-        # Label
+        # Label placed cleanly under its own word
         if i < len(labels):
             lines.append(
-                f'  <text x="{MARGIN}" y="{y_off + 25}" '
+                f'  <text x="{label_x:.1f}" y="{y_off + 28}" '
                 f'font-size="10" fill="#aaa">{labels[i]}</text>'
             )
 

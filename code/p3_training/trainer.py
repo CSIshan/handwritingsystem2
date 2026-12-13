@@ -195,7 +195,7 @@ class Trainer:
                 engine,
                 self.preview_words,
                 str(preview_dir / f"epoch_{epoch:04d}.svg"),
-                temperature=0.7,
+                temperature=0.25,
             )
         except Exception as e:
             log.warning(f"Preview SVG skipped at epoch {epoch}: {e}")

@@ -4,6 +4,7 @@ perfect
 hair
 opportunity
 kit
+SKIP
 basis
 classic
 command

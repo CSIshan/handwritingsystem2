@@ -16,6 +16,7 @@ function
 effort
 feature
 function
+SKIP
 effort
 practice
 discipline
@@ -27,6 +28,7 @@ address
 administration
 adult
 advice
+SKIP
 agency
 agent
 agreement
@@ -39,6 +41,7 @@ application
 argument
 army
 article
+SKIP
 audience
 author
 background

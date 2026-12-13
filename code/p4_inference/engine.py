@@ -143,14 +143,14 @@ class InferenceEngine:
     def generate(
         self,
         word:        str,
-        temperature: float = 1.0,
+        temperature: float = 0.25,
         max_steps:   int   = 500,
     ) -> List[StrokePoint]:
         """
         Generate stroke sequence for a word.
         Returns different result each call (natural variation).
 
-        temperature: 0.5=neat/tight, 1.0=natural, 1.5=loose/casual
+        temperature: 0.1=ultra-neat, 0.25=natural (default), 0.5=loose/casual
         """
         self._warn_unknown_chars(word)
 
@@ -186,7 +186,7 @@ class InferenceEngine:
     def generate_batch(
         self,
         words:       List[str],
-        temperature: float = 1.0,
+        temperature: float = 0.25,
         max_steps:   int   = 500,
     ) -> List[List[StrokePoint]]:
         """
@@ -221,7 +221,7 @@ class InferenceEngine:
 
         widths, ascents, descents = [], [], []
         for _ in range(n_samples):
-            strokes = self.generate(word, temperature=0.8)
+            strokes = self.generate(word, temperature=0.2)
             if not strokes:
                 continue
             xs = [s.x for s in strokes]

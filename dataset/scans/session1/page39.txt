@@ -18,6 +18,7 @@ friends
 sure
 faq
 trade
+SKIP
 edition
 cars
 messages

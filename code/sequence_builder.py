@@ -153,7 +153,9 @@ def strokes_mm_to_record(
     ascent_mm = max(0.0, y_max)
     descent_mm = max(0.0, -y_min)
 
-    if width_mm < 0.8 or width_mm > 110.0:
+    min_w = 0.3 if len(word) == 1 else 0.8
+    max_w = 11.5 if len(word) == 1 else 110.0
+    if width_mm < min_w or width_mm > max_w:
         return None, "bad_width"
     if ascent_mm > 25.0 or descent_mm > 20.0:
         return None, "bad_height"
@@ -214,6 +216,24 @@ def _extract_word_pieces_mm(rec: WordRecord, frame: BaselineFrame, extractor: Sk
     return pieces_mm, start_kinds, end_kinds, closed_flags
 
 
+# Verified 10-row letter layout for the 5 single-character drill pages (page1-page5).
+# Row 8 of page3 mixes 'n' and 'o', so it is set to None on count mismatch (zero mislabelling).
+SINGLE_CHAR_ROW_MAP: dict[str, list[str | None]] = {
+    "page1.png": ["a", "a", "b", "b", "c", "c", "d", "d", "e", "e"],
+    "page2.png": ["f", "f", "g", "g", "h", "h", "i", "i", "j", "j"],
+    "page3.png": ["k", "k", "l", "l", "m", "m", "n", "n", None, "o"],
+    "page4.png": ["p", "p", "q", "q", "r", "r", "s", "s", "t", "t"],
+    "page5.png": ["u", "u", "v", "v", "w", "w", "x", "x", "y", "z"],
+}
+
+
+def _only_narrow_flag(rec: WordRecord) -> bool:
+    """True if a 1-character record's ONLY flag(s) are 'too narrow' (< 3 mm word threshold)."""
+    if not rec.flagged:
+        return True
+    return all(r.startswith("too narrow") for r in rec.flag_reasons)
+
+
 def _page_sort_key(path: Path) -> tuple[int, str]:
     digits = "".join(ch for ch in path.stem if ch.isdigit())
     return (int(digits) if digits else 10**9, path.name)
@@ -240,7 +260,7 @@ def build_scan_records(
         raise FileNotFoundError(f"No scan images found in {scans_dir}")
 
     cache_dir.mkdir(parents=True, exist_ok=True)
-    model_tag = f"{model_path.stem}_{decode_mode}_b{beam}"
+    model_tag = f"{model_path.stem}_{decode_mode}_b{beam}_v2"
     model = None
     pipeline = PagePipeline()
 
@@ -264,10 +284,34 @@ def build_scan_records(
         if cached_items is None:
             t0 = time.time()
             page_res = pipeline.process_with_wordlist(str(page_path))
-            clean_recs = [
-                r for r in page_res.records
-                if not r.flagged and r.label and r.label.isalpha() and r.measure is not None
-            ]
+
+            # Rescue single-character drill pages (page1-page5) by verified row-letter map
+            row_map = SINGLE_CHAR_ROW_MAP.get(page_path.name)
+            if row_map is not None and len(page_res.rows) == len(row_map):
+                clean_recs = []
+                for r in page_res.records:
+                    if r.measure is None or r.row_index >= len(row_map):
+                        continue
+                    # If normal wordlist matched cleanly, keep exact label; else use pure row letter
+                    lbl = r.label if (r.label and not any("mismatch" in fr for fr in r.flag_reasons)) else row_map[r.row_index]
+                    if not lbl or lbl.upper() == "SKIP" or not lbl.isalpha():
+                        continue
+                    # Reject merged pairs or suspect baselines, but allow narrow 1-char letters
+                    if r.measure.width_mm > 11.5:
+                        continue
+                    if any(fr.startswith("row has no baseline") for fr in r.flag_reasons):
+                        continue
+                    r.label = lbl
+                    clean_recs.append(r)
+            else:
+                clean_recs = [
+                    r for r in page_res.records
+                    if r.label
+                    and r.label.upper() != "SKIP"
+                    and r.label.isalpha()
+                    and r.measure is not None
+                    and (not r.flagged or (len(r.label) == 1 and _only_narrow_flag(r)))
+                ]
             if not clean_recs:
                 # Save empty marker so we don't re-process mismatched pages next run
                 cache_file.write_text(json.dumps({"status": "skipped_mismatch", "words": []}), encoding="utf-8")
@@ -348,7 +392,7 @@ def build_scan_records(
                 source="scan",
                 meta={"page": page_path.name, "order_conf": conf},
                 step_mm=step_mm,
-                smooth_passes=1,
+                smooth_passes=2,
                 max_seq_len=max_seq_len,
             )
             if err is not None:

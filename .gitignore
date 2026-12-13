@@ -23,7 +23,10 @@ dataset/tablet/orderer_rnn_v2.pt
 dataset/tablet/orderer_rnn_1100.pt
 dataset/tablet/orderer_tf.pt
 
-# Generated P3 training dataset & checkpoints (built locally on training machine)
+# Generated P3 training dataset & heavy checkpoints (built locally on training machine)
 dataset/training/
-dataset/model/
 dataset/verified/
+dataset/model/*
+!dataset/model/checkpoint_best_slim.pt
+!dataset/model/vocab.json
+!dataset/model/training_log.json

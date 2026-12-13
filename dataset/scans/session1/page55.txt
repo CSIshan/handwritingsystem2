@@ -3,6 +3,7 @@ care
 respect
 support
 trust
+SKIP
 happy
 sad
 angry

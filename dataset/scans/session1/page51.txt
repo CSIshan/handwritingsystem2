@@ -48,6 +48,7 @@ player
 projects
 lyrics
 often
+SKIP
 subscribe
 submit
 germany

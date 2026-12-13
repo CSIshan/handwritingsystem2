@@ -75,6 +75,14 @@ def mdn_sample(
     log_pi = torch.log(pi.detach().float().clamp(min=1e-9)) / temp
     pi_temp = torch.softmax(log_pi, dim=-1)
 
+    # Prune tiny tail mixture components (e.g. rare pen-lift Gaussians) at normal
+    # temperatures so they never randomly fire mid-stroke and derail a word.
+    if temp < 0.85:
+        keep = pi_temp >= 0.02
+        if bool(keep.any()):
+            pi_temp = pi_temp * keep.float()
+            pi_temp = pi_temp / pi_temp.sum().clamp(min=1e-9)
+
     k = int(torch.multinomial(pi_temp, 1).item())
 
     mx = float(mu_x[k].item())
