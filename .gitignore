@@ -1,0 +1,29 @@
+# OS & Python artifacts
+.DS_Store
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+code/.venv/
+
+# Rebuildable caches & debug previews (hundreds of MB — never commit)
+dataset/tablet/derived_cache/
+dataset/tablet/backup_before_cal_fix/
+dataset/order_preview*/
+dataset/ordered_pages/
+dataset/session_output/
+dataset/page_output/
+dataset/tuning_debug/
+dataset/debug_*.png
+
+# Old intermediate stroke-orderer checkpoints (keep champion orderer_rnn_chunks.pt)
+dataset/tablet/orderer.pt
+dataset/tablet/orderer_rnn.pt
+dataset/tablet/orderer_rnn_v2.pt
+dataset/tablet/orderer_rnn_1100.pt
+dataset/tablet/orderer_tf.pt
+
+# Generated P3 training dataset & checkpoints (built locally on training machine)
+dataset/training/
+dataset/model/
+dataset/verified/

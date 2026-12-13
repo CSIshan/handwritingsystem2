@@ -1,0 +1,13 @@
+{
+  "id": "cal_20261211_225758_fixed",
+  "mm_per_px_x": 0.10526315789473684,
+  "mm_per_px_y": 0.10526315789473684,
+  "method": "manual-30x20mm+size5",
+  "measured_at": "2026-12-11T22:57:58",
+  "device_pixel_ratio": 2,
+  "screen_w": 1680,
+  "screen_h": 1050,
+  "comfortable_height_mm": 13.371546052631578,
+  "target_height_mm": 8.0,
+  "size_scale": 0.5982853417631214
+}

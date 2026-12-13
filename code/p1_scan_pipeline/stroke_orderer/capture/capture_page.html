@@ -1,0 +1,454 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Handwriting capture</title>
+<style>
+  :root { --bg:#fbfbf9; --fg:#1a1a1a; --box:#ffffff; --line:#9a9a9a; --guide:#cbd5e1; --base:#94a3b8; --ink:#111; --ok:#1b7a3a; --bad:#b3261e; --muted:#6b6b6b; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#1a1a1a; --fg:#ececec; --box:#242424; --line:#666; --guide:#3a424d; --base:#556070; --ink:#f4f4f4; --ok:#5fcf86; --bad:#ff8a80; --muted:#9a9a9a; }
+  }
+  body { font-family: system-ui, sans-serif; margin: 0; padding: 12px 24px; min-height: 100vh; box-sizing: border-box;
+         display: grid; grid-template-rows: 1fr auto 1fr; justify-items: center; background: var(--bg); color: var(--fg); }
+  #above { align-self: end; display: flex; flex-direction: column; align-items: center; width: 100%; max-width: 1100px; padding-bottom: 10px; }
+  #below { align-self: start; width: 100%; max-width: 1100px; text-align: center; padding-top: 8px; }
+  #top { display:flex; align-items:baseline; justify-content:center; gap:16px; flex-wrap:wrap; }
+  #wordlabel { font-size: 20px; color: var(--muted); }
+  #word { font-size: 44px; font-weight: 600; letter-spacing: 1px; }
+  #progress, #hint { color: var(--muted); font-size: 14px; }
+  #hint { margin: 4px 0; }
+  #banner { margin: 6px 0 0; padding: 6px 12px; border-radius: 6px; font-size: 14px; display:none; }
+  #banner.err { display:block; background: color-mix(in srgb, var(--bad) 18%, transparent); color: var(--bad); }
+  #banner.ok  { display:block; background: color-mix(in srgb, var(--ok) 18%, transparent); color: var(--ok); }
+  canvas { grid-row: 2; display:block; background: var(--box); border: 1px solid var(--line); touch-action: none; cursor: crosshair; }
+  #cal, #sizecal { display:none; margin: 8px 0 0; padding: 10px 14px; border: 1px solid var(--line); border-radius: 8px; max-width: 900px; font-size: 14px; text-align: center; }
+  #cal p, #sizecal p { margin: 4px 0; }
+  #cal input, #sizecal input { width: 80px; font: inherit; padding: 2px 6px; }
+  button { font: inherit; padding: 4px 12px; margin-right: 8px; }
+  .step { margin: 4px 0; }
+</style>
+</head>
+<body>
+<div id="above">
+  <div id="top">
+    <span id="wordlabel"></span>
+    <div id="word">...</div>
+    <div id="progress"></div>
+  </div>
+  <div id="banner"></div>
+
+  <div id="cal">
+    <strong>Calibration (Step 1: Ruler)</strong> (needed once, and again whenever zoom or screen size changes)
+    <p id="calwhy"></p>
+    <div class="step">1. Put a ruler on the pad. Draw ONE straight horizontal line along it.
+      Its length in mm: <input id="lenx" type="number" value="100" min="10" step="1">
+      <span id="calx"></span></div>
+    <div class="step">2. Draw ONE straight vertical line along the ruler.
+      Its length in mm: <input id="leny" type="number" value="60" min="10" step="1">
+      <span id="caly"></span></div>
+    <button id="calsave" disabled>Save calibration</button>
+    <span id="calstatus"></span>
+  </div>
+
+  <div id="sizecal">
+    <strong>Calibration (Step 2: Comfortable writing size)</strong>
+    <p id="sizeinfo">Write 1 initial word to place the guide lines, then 5 ascender words inside the lines. The first word is ignored; we average the last 5 heights and scale to paper size.</p>
+    <div class="step">Target paper height (mm): <input id="targetmm" type="number" value="8" min="2" max="30" step="0.5">
+      &nbsp; <span id="sizeheights"></span></div>
+  </div>
+</div>
+
+<canvas id="c" width="1100" height="360"></canvas>
+
+<div id="below">
+  <p id="hint"><span></span>Write the word with the pen.
+    <b>Enter</b> = accept &nbsp; <b>R</b> = redo &nbsp; <b>U</b> = undo last saved &nbsp; <b>S</b> = skip &nbsp; <b>G</b> = resize lines &nbsp; <b>C</b> = recalibrate ruler.
+    Use Brave/Chrome at 100% zoom (Cmd+0).</p>
+  <button id="undobtn" type="button">Undo last saved word (U)</button>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const canvas = $('c'), ctx = canvas.getContext('2d');
+const SIZE_WORDS = ['the', 'hand', 'that', 'hello', 'table', 'band']; // word 0 sets lines only; words 1-5 are averaged
+
+let words = [], idx = 0, calibration = null, mode = 'loading';
+let strokes = [], current = null, t0 = null, attempt = 1, saving = false;
+let warnedNonPen = false;
+let calDraw = { x: null, y: null };      // measured px lengths
+let sizeIdx = 0, sizeHeightsMm = [], activeGuideMm = null;
+
+function banner(msg, kind) {
+  const b = $('banner');
+  b.textContent = msg || '';
+  b.className = msg ? kind : '';
+}
+
+function envMatches() {
+  return calibration &&
+    calibration.device_pixel_ratio === window.devicePixelRatio &&
+    calibration.screen_w === window.screen.width &&
+    calibration.screen_h === window.screen.height;
+}
+
+function updateProgress() {
+  const done = words.filter(w => w.done).length;
+  if (mode === 'size_calibrate') {
+    const nMeasured = SIZE_WORDS.length - 1;
+    if (sizeIdx === 0) {
+      $('wordlabel').textContent = 'Set initial lines:';
+      $('progress').textContent = 'Not counted in average — sets initial guide lines. Press Enter (R = redo)';
+    } else {
+      $('wordlabel').textContent = `Size check (${sizeIdx}/${nMeasured}):`;
+      $('progress').textContent = 'Press Enter after each word (R = redo)';
+    }
+    $('word').textContent = SIZE_WORDS[sizeIdx];
+    $('sizeheights').textContent = sizeHeightsMm.length
+      ? 'Measured: ' + sizeHeightsMm.map(h => h.toFixed(1) + ' mm').join(', ')
+      : '';
+    return;
+  }
+  $('progress').textContent = words.length ? `${done} of ${words.length} saved` : '';
+  const recording = (mode === 'record' && words[idx]);
+  $('wordlabel').textContent = recording ? 'Write:' : '';
+  $('word').textContent = recording ? words[idx].text : (mode === 'calibrate' ? 'Calibrate' : '...');
+}
+
+function nextUndone(from) {
+  for (let k = 1; k <= words.length; k++) {
+    const j = (from + k) % words.length;
+    if (!words[j].done) return j;
+  }
+  return -1;
+}
+
+function clearWord() { strokes = []; current = null; t0 = null; draw(); }
+
+function drawGuides(style) {
+  if ((mode !== 'record' && mode !== 'size_calibrate') || !calibration || !(calibration.mm_per_px_y > 0)) return;
+  if (!(activeGuideMm > 0)) return;
+  const midY = canvas.height / 2;
+  const halfGap = (activeGuideMm / 2) / calibration.mm_per_px_y;
+  const topY = midY - halfGap, baseY = midY + halfGap;
+  if (topY <= 4 || baseY >= canvas.height - 4) return;
+  ctx.save();
+  ctx.lineWidth = 1;
+  ctx.strokeStyle = style.getPropertyValue('--guide').trim() || '#cbd5e1';
+  ctx.setLineDash([6, 6]);
+  ctx.beginPath(); ctx.moveTo(0, topY); ctx.lineTo(canvas.width, topY); ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.strokeStyle = style.getPropertyValue('--base').trim() || '#94a3b8';
+  ctx.beginPath(); ctx.moveTo(0, baseY); ctx.lineTo(canvas.width, baseY); ctx.stroke();
+  ctx.restore();
+}
+
+function draw() {
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  const style = getComputedStyle(document.body);
+  drawGuides(style);
+  ctx.strokeStyle = style.getPropertyValue('--ink').trim() || '#111';
+  ctx.fillStyle = ctx.strokeStyle;
+  ctx.lineWidth = 1.6; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  for (const s of strokes.concat(current ? [current] : [])) {
+    if (!s.length) continue;
+    if (s.length === 1) { ctx.beginPath(); ctx.arc(s[0][0], s[0][1], 1.6, 0, 6.3); ctx.fill(); continue; }
+    ctx.beginPath(); ctx.moveTo(s[0][0], s[0][1]);
+    for (let i = 1; i < s.length; i++) ctx.lineTo(s[i][0], s[i][1]);
+    ctx.stroke();
+  }
+}
+
+function canvasInfo() {
+  if (!calibration) return;
+  const w = canvas.width * calibration.mm_per_px_x, h = canvas.height * calibration.mm_per_px_y;
+  let msg = `Writing area ${w.toFixed(0)} x ${h.toFixed(0)} mm`;
+  if (calibration.comfortable_height_mm && calibration.size_scale) {
+    msg += ` | Lines ${calibration.comfortable_height_mm.toFixed(1)} mm (scaled x${calibration.size_scale.toFixed(2)} -> ${(calibration.target_height_mm || 8).toFixed(1)} mm paper)`;
+  }
+  msg += '. ';
+  if (w < 80 || h < 25) msg += 'That is small: change the Wacom mapping or use a larger area. ';
+  $('hint').firstElementChild.textContent = msg;
+}
+
+function setMode(m) {
+  mode = m;
+  $('cal').style.display = (m === 'calibrate') ? 'block' : 'none';
+  $('sizecal').style.display = (m === 'size_calibrate') ? 'block' : 'none';
+  updateProgress();
+}
+
+function startSizeCalibrate() {
+  sizeIdx = 0;
+  sizeHeightsMm = [];
+  activeGuideMm = null;
+  if (calibration && calibration.target_height_mm) $('targetmm').value = calibration.target_height_mm;
+  setMode('size_calibrate');
+  clearWord();
+  canvasInfo();
+}
+
+async function loadState(keepBanner = false) {
+  try {
+    const r = await fetch('/api/state');
+    const st = await r.json();
+    words = st.words; calibration = st.calibration;
+  } catch (e) {
+    banner('Cannot reach the local helper. Is capture_server running?', 'err');
+    return;
+  }
+  if (!calibration) {
+    $('calwhy').textContent = 'No calibration saved yet.';
+    activeGuideMm = null;
+    setMode('calibrate');
+  } else if (!envMatches()) {
+    $('calwhy').textContent = 'Zoom or screen size is different from when you calibrated. Press Cmd+0 to reset zoom, or recalibrate.';
+    activeGuideMm = null;
+    setMode('calibrate');
+  } else if (!(calibration.comfortable_height_mm > 0)) {
+    startSizeCalibrate();
+    return;
+  } else {
+    activeGuideMm = calibration.comfortable_height_mm;
+    const j = words.findIndex(w => !w.done);
+    if (j < 0) { banner('All words are saved.', 'ok'); idx = 0; setMode('record'); clearWord(); canvasInfo(); return; }
+    idx = j; setMode('record'); if (!keepBanner) banner(''); canvasInfo();
+  }
+  clearWord();
+}
+
+// ── pen events ───────────────────────────────────────────────────────────────
+function addPoint(ev) {
+  const r = canvas.getBoundingClientRect();
+  const x = ev.clientX - r.left, y = ev.clientY - r.top;
+  const t = ev.timeStamp - t0;
+  const last = current[current.length - 1];
+  if (last && last[2] === t && last[0] === x && last[1] === y) return;
+  current.push([x, y, t, ev.pressure]);
+}
+
+canvas.addEventListener('pointerdown', e => {
+  if (e.pointerType !== 'pen') {
+    if (!warnedNonPen) { banner('Only the pen is recorded (mouse/touch ignored).', 'err'); warnedNonPen = true; }
+    return;
+  }
+  if (saving || (mode !== 'record' && mode !== 'calibrate' && mode !== 'size_calibrate')) return;
+  if ((mode === 'record' || mode === 'size_calibrate') && !envMatches()) {
+    banner('Zoom or screen changed since calibration. Press Cmd+0 or recalibrate (reload the page).', 'err');
+    return;
+  }
+  e.preventDefault();
+  try { canvas.setPointerCapture(e.pointerId); } catch (err) { /* not fatal */ }
+  if (mode === 'calibrate') { strokes = []; t0 = e.timeStamp; }
+  if (t0 === null) t0 = e.timeStamp;
+  current = [];
+  addPoint(e);
+  draw();
+});
+
+canvas.addEventListener('pointermove', e => {
+  if (!current) return;
+  e.preventDefault();
+  const list = (typeof e.getCoalescedEvents === 'function') ? e.getCoalescedEvents() : [];
+  for (const ev of (list.length ? list : [e])) addPoint(ev);
+  draw();
+});
+
+function endStroke(e) {
+  if (!current) return;
+  // keep the final lift position, but do not turn a single-point tap into a 2-point stroke
+  if (e && e.type === 'pointerup') {
+    const r = canvas.getBoundingClientRect();
+    const last = current[current.length - 1];
+    const x = e.clientX - r.left, y = e.clientY - r.top;
+    if (last && Math.hypot(x - last[0], y - last[1]) > 0.25) addPoint(e);
+  }
+  strokes.push(current);
+  const finished = current;
+  current = null;
+  draw();
+  if (mode === 'calibrate') measureCalibration(finished);
+}
+canvas.addEventListener('pointerup', endStroke);
+canvas.addEventListener('pointercancel', endStroke);
+
+// ── calibration ──────────────────────────────────────────────────────────────
+function measureCalibration(s) {
+  if (s.length < 2) return;
+  const a = s[0], b = s[s.length - 1];
+  const dx = Math.abs(b[0] - a[0]), dy = Math.abs(b[1] - a[1]);
+  if (dx > 3 * dy && dx > 50) {
+    calDraw.x = dx; $('calx').textContent = `measured ${dx.toFixed(1)} px`;
+  } else if (dy > 3 * dx && dy > 50) {
+    calDraw.y = dy; $('caly').textContent = `measured ${dy.toFixed(1)} px`;
+  } else {
+    banner('That line was not straight enough or too short. Draw it again.', 'err');
+    return;
+  }
+  banner('');
+  $('calsave').disabled = !(calDraw.x && calDraw.y);
+}
+
+$('calsave').addEventListener('click', async () => {
+  const lx = parseFloat($('lenx').value), ly = parseFloat($('leny').value);
+  if (!(lx > 0 && ly > 0)) { banner('Enter both ruler lengths in mm.', 'err'); return; }
+  const body = {
+    mm_per_px_x: lx / calDraw.x, mm_per_px_y: ly / calDraw.y,
+    method: 'ruler-lines',
+    device_pixel_ratio: window.devicePixelRatio,
+    screen_w: window.screen.width, screen_h: window.screen.height,
+  };
+  try {
+    const r = await fetch('/api/calibration', { method: 'POST', body: JSON.stringify(body) });
+    const j = await r.json();
+    if (!j.ok) { banner(j.error, 'err'); return; }
+    banner(`Ruler saved (1 px = ${body.mm_per_px_x.toFixed(4)} mm x, ${body.mm_per_px_y.toFixed(4)} mm y). Now write 5 words for comfortable size.`, 'ok');
+    calDraw = { x: null, y: null };
+    await loadState(true);
+  } catch (e) { banner('Could not save calibration: ' + e, 'err'); }
+});
+
+async function acceptSizeWord() {
+  if (mode !== 'size_calibrate' || saving || !strokes.length) return;
+  let minY = Infinity, maxY = -Infinity;
+  for (const s of strokes) for (const pt of s) { if (pt[1] < minY) minY = pt[1]; if (pt[1] > maxY) maxY = pt[1]; }
+  const hMm = (maxY - minY) * calibration.mm_per_px_y;
+  if (!(hMm >= 2.0)) {
+    banner('That looked too small to measure — write the word again (R to clear).', 'err');
+    return;
+  }
+  banner('');
+  if (sizeIdx === 0) {
+    activeGuideMm = hMm;      // word 0 only places the initial guide lines; disregarded from the average
+  } else {
+    sizeHeightsMm.push(hMm);
+  }
+  if (sizeIdx + 1 < SIZE_WORDS.length) {
+    sizeIdx++;
+    updateProgress();
+    clearWord();
+    return;
+  }
+  // all 5 guided words done: average their heights -> final guide spacing + scale factor
+  const avgMm = sizeHeightsMm.reduce((a, b) => a + b, 0) / sizeHeightsMm.length;
+  const targetMm = parseFloat($('targetmm').value) || 8.0;
+  if (!(targetMm >= 2.0 && targetMm <= 30.0)) {
+    banner('Target paper height must be between 2 and 30 mm.', 'err');
+    sizeHeightsMm.pop();
+    return;
+  }
+  saving = true;
+  const body = {
+    mm_per_px_x: calibration.mm_per_px_x,
+    mm_per_px_y: calibration.mm_per_px_y,
+    method: 'ruler-lines+size5',
+    device_pixel_ratio: window.devicePixelRatio,
+    screen_w: window.screen.width,
+    screen_h: window.screen.height,
+    comfortable_height_mm: avgMm,
+    target_height_mm: targetMm,
+  };
+  try {
+    const r = await fetch('/api/calibration', { method: 'POST', body: JSON.stringify(body) });
+    const j = await r.json();
+    if (!j.ok) { banner(j.error, 'err'); sizeHeightsMm.pop(); saving = false; return; }
+    const scale = targetMm / avgMm;
+    banner(`Size calibrated: avg ${avgMm.toFixed(1)} mm -> scale x${scale.toFixed(2)} (target ${targetMm.toFixed(1)} mm). Guide lines updated to ${avgMm.toFixed(1)} mm.`, 'ok');
+    await loadState(true);
+  } catch (e) {
+    banner('Could not save size calibration: ' + e, 'err');
+    sizeHeightsMm.pop();
+  }
+  saving = false;
+}
+
+// ── accept / redo / skip ─────────────────────────────────────────────────────
+async function accept() {
+  if (mode !== 'record' || saving || !strokes.length) return;
+  saving = true;
+  const w = words[idx];
+  try {
+    const r = await fetch('/api/word', {
+      method: 'POST',
+      body: JSON.stringify({ word_id: w.id, attempt: attempt, strokes: strokes }),
+    });
+    const j = await r.json();
+    if (!j.ok) { banner('NOT SAVED: ' + j.error, 'err'); saving = false; return; }
+    w.done = true; attempt = 1;
+    const n = nextUndone(idx);
+    if (n < 0) { banner('All words are saved.', 'ok'); clearWord(); updateProgress(); saving = false; return; }
+    idx = n; clearWord(); banner(''); updateProgress();
+  } catch (e) {
+    banner('NOT SAVED (helper unreachable): ' + e, 'err');
+  }
+  saving = false;
+}
+
+function recalibrate() {
+  if (saving || current) return;
+  $('calwhy').textContent = 'Recalibrating on request.';
+  calDraw = { x: null, y: null }; $('calx').textContent = ''; $('caly').textContent = '';
+  $('calsave').disabled = true;
+  activeGuideMm = null;
+  strokes = []; t0 = null; draw();
+  setMode('calibrate');
+}
+
+function recalibrateSize() {
+  if (saving || current || !calibration || !envMatches()) return;
+  banner('');
+  startSizeCalibrate();
+}
+
+async function undoLast() {
+  if (mode !== 'record' || saving || current) return;
+  saving = true;
+  try {
+    const r = await fetch('/api/undo', { method: 'POST', body: '{}' });
+    const j = await r.json();
+    if (!j.ok) { banner('Cannot undo: ' + j.error, 'err'); saving = false; return; }
+    const found = words.findIndex(w => w.id === j.word_id);
+    if (found >= 0) {
+      words[found].done = false;
+      idx = found;
+    }
+    attempt = 1;
+    clearWord();
+    updateProgress();
+    banner(`Undid "${j.text}" — write it again.`, 'ok');
+  } catch (e) {
+    banner('Undo failed (helper unreachable): ' + e, 'err');
+  }
+  saving = false;
+}
+
+$('undobtn').addEventListener('click', () => { $('undobtn').blur(); undoLast(); });
+
+function redo() {
+  if (mode === 'record') { attempt++; clearWord(); }
+  else if (mode === 'size_calibrate') { clearWord(); }
+}
+function skip() { if (mode !== 'record') return; const n = nextUndone(idx); if (n >= 0) { idx = n; attempt = 1; clearWord(); updateProgress(); } }
+
+window.addEventListener('keydown', e => {
+  if (e.target && e.target.tagName === 'INPUT') return;
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    if (mode === 'size_calibrate') acceptSizeWord();
+    else accept();
+  }
+  else if (e.key === 'r' || e.key === 'R') { e.preventDefault(); redo(); }
+  else if (e.key === 'u' || e.key === 'U') { e.preventDefault(); undoLast(); }
+  else if (e.key === 's' || e.key === 'S') { e.preventDefault(); skip(); }
+  else if (e.key === 'g' || e.key === 'G') { e.preventDefault(); recalibrateSize(); }
+  else if (e.key === 'c' || e.key === 'C') { e.preventDefault(); recalibrate(); }
+});
+
+window.addEventListener('resize', () => {
+  if ((mode === 'record' || mode === 'size_calibrate') && !envMatches()) banner('Zoom or screen changed. Press Cmd+0 or recalibrate.', 'err');
+});
+
+loadState();
+</script>
+</body>
+</html>
