@@ -77,14 +77,16 @@ class Decoder(nn.Module):
         H = cfg.decoder_hidden
         self.use_attention = cfg.use_attention
         self.attn_k = cfg.attn_components
+        self.use_abs_y = bool(getattr(cfg, "use_abs_y", False))
+        self.stroke_in_dim = 4 if self.use_abs_y else 3
 
         self.hidden_proj = nn.Linear(E, H)
         self.cell_proj = nn.Linear(E, H)
 
-        self.lstm1 = nn.LSTMCell(3 + E, H)
+        self.lstm1 = nn.LSTMCell(self.stroke_in_dim + E, H)
         if self.use_attention:
             self.window_head = nn.Linear(H, 3 * self.attn_k)
-        self.lstm2 = nn.LSTMCell(3 + H + E, H)
+        self.lstm2 = nn.LSTMCell(self.stroke_in_dim + H + E, H)
         self.dropout = nn.Dropout(cfg.dropout)
 
         mdn_out_dim = cfg.mdn_components * 6
@@ -202,15 +204,29 @@ class Decoder(nn.Module):
 
         prev_stroke = torch.zeros(B, 3, device=device, dtype=target_strokes.dtype)
         b_idx = torch.arange(B, device=device)
+        scale = float(getattr(self.cfg, "coord_scale", 1.0)) or 1.0
+        y_abs_gt = torch.cumsum(target_strokes[:, :, 1], dim=1) / scale if self.use_abs_y else None
+        cur_y = torch.zeros(B, device=device, dtype=target_strokes.dtype)
 
         h_outs = []
         for t in range(T):
             if t == 0:
-                inp_stroke = prev_stroke
+                inp3 = prev_stroke
+                cur_y = torch.zeros(B, device=device, dtype=target_strokes.dtype)
             elif teacher_forcing_ratio >= 1.0 or _random.random() < teacher_forcing_ratio:
-                inp_stroke = target_strokes[:, t - 1, :]
+                inp3 = target_strokes[:, t - 1, :]
+                if self.use_abs_y:
+                    cur_y = y_abs_gt[:, t - 1]
             else:
-                inp_stroke = prev_stroke
+                inp3 = prev_stroke
+                if self.use_abs_y:
+                    cur_y = cur_y + prev_stroke[:, 1] / scale
+
+            if self.use_abs_y:
+                y_norm = (cur_y / 10.0).clamp(-2.5, 2.5).unsqueeze(-1)
+                inp_stroke = torch.cat([inp3, y_norm], dim=-1)
+            else:
+                inp_stroke = inp3
 
             out, state = self.step(inp_stroke, encoder_outputs, state)
             h_outs.append(out)
@@ -349,7 +365,9 @@ class HandwritingModel(nn.Module):
 
         enc_out, _ = self.encoder(char_ids, char_lens)
         state = self.decoder._init_state(enc_out, char_lens)
-        prev_stroke = torch.zeros(1, 3, device=device)
+        prev_stroke = torch.zeros(1, self.decoder.stroke_in_dim, device=device)
+        scale = float(getattr(self.cfg, "coord_scale", 1.0)) or 1.0
+        cur_y = 0.0
         generated = []
 
         for step in range(max_steps):
@@ -363,13 +381,20 @@ class HandwritingModel(nn.Module):
             dx, dy = mdn_sample(pi, mu_x, mu_y, sx, sy, rho, temperature)
             pen_up = 1 if pen_prob > 0.5 else 0
             generated.append([dx, dy, pen_up])
+            cur_y += dy / scale
 
             if stop_prob > 0.5 and step > 5:
                 break
 
-            prev_stroke = torch.tensor(
-                [[dx, dy, float(pen_up)]], dtype=torch.float32, device=device
-            )
+            if self.decoder.use_abs_y:
+                y_norm = max(-2.5, min(2.5, cur_y / 10.0))
+                prev_stroke = torch.tensor(
+                    [[dx, dy, float(pen_up), y_norm]], dtype=torch.float32, device=device
+                )
+            else:
+                prev_stroke = torch.tensor(
+                    [[dx, dy, float(pen_up)]], dtype=torch.float32, device=device
+                )
 
         return generated
 

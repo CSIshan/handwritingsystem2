@@ -37,8 +37,7 @@ spend
 factory
 interior
 revised
-grow
-americans
+SKIP
 optical
 promotion
 relative

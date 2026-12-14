@@ -113,6 +113,105 @@ def _smooth_stroke(pts: np.ndarray, passes: int = 1) -> np.ndarray:
     return out
 
 
+def _stroke_arc_length(pts: np.ndarray) -> float:
+    if len(pts) < 2:
+        return 0.0
+    d = np.diff(pts[:, :2], axis=0)
+    return float(np.hypot(d[:, 0], d[:, 1]).sum())
+
+
+def _inline_delayed_diacritics(
+    strokes: list[np.ndarray],
+) -> tuple[list[np.ndarray], int]:
+    """
+    Splice delayed backward diacritics (i/j dots, t/f/tt crossbars) right into
+    the base stroke where the pen passes that letter.
+
+    Why: Graves monotonic Gaussian attention moves strictly left->right and
+    cannot look back 20-40mm to find an earlier 'i' or 't'. Splicing delayed
+    marks at their closest stem point keeps every dot/crossbar inside a tiny
+    local ~2-4mm hop while attention sits directly on that character, producing
+    identical ink on paper with dramatically cleaner dot/crossbar placement.
+    """
+    out: list[np.ndarray] = []
+    is_mark: list[bool] = []
+    spliced_count = 0
+
+    for st in strokes:
+        if len(st) == 0:
+            continue
+        if not out:
+            out.append(st)
+            is_mark.append(False)
+            continue
+
+        s_len = _stroke_arc_length(st)
+        x_min, x_max = float(st[:, 0].min()), float(st[:, 0].max())
+        y_min, y_max = float(st[:, 1].min()), float(st[:, 1].max())
+        s_w = x_max - x_min
+        s_h = y_max - y_min
+        s_x0 = float(st[0, 0])
+        s_cx = 0.5 * (x_min + x_max)
+        s_cy = 0.5 * (y_min + y_max)
+        prev_end_x = float(out[-1][-1, 0])
+
+        is_diacritic_sized = (s_len <= 24.0) and (s_w <= 22.0) and (s_h <= 5.5)
+        jumps_back = (s_x0 < prev_end_x - 2.0) and (s_cx < prev_end_x - 1.5)
+
+        if is_diacritic_sized and jumps_back:
+            is_tiny_dot = (s_len <= 3.0) and (s_w <= 3.0)
+            host_indices = [i for i, m in enumerate(is_mark) if not m]
+            if not host_indices:
+                host_indices = list(range(len(out)))
+
+            best_score = float("inf")
+            per_host: list[tuple[int, np.ndarray, np.ndarray]] = []
+            for hi in host_indices:
+                host = out[hi]
+                d_mat = np.hypot(
+                    host[:, None, 0] - st[None, :, 0],
+                    host[:, None, 1] - st[None, :, 1],
+                )
+                raw_d = d_mat.min(axis=1)
+                score = raw_d + (np.where(host[:, 1] >= s_cy, 1.2, 0.0) if is_tiny_dot else 0.0)
+                local_min = float(score.min())
+                if local_min < best_score:
+                    best_score = local_min
+                per_host.append((hi, raw_d, score))
+
+            # Pick the latest point (hi, pj) within 0.5mm of best_score (ideal for double-tt crossbars)
+            chosen = None
+            for hi, raw_d, score in per_host:
+                near = np.where((score <= best_score + 0.5) & (raw_d <= 9.0))[0]
+                if len(near) > 0:
+                    chosen = (hi, int(near[-1]))
+
+            if chosen is not None:
+                hi, pj = chosen
+                is_already_at_end = (
+                    hi == len(out) - 1
+                    and _stroke_arc_length(out[hi][pj:]) <= 2.5
+                )
+                if not is_already_at_end:
+                    host = out[hi]
+                    if pj == 0:
+                        out[hi:hi + 1] = [st, host]
+                        is_mark[hi:hi + 1] = [True, False]
+                    elif pj >= len(host) - 1:
+                        out[hi:hi + 1] = [host, st]
+                        is_mark[hi:hi + 1] = [False, True]
+                    else:
+                        out[hi:hi + 1] = [host[:pj + 1], st, host[pj:]]
+                        is_mark[hi:hi + 1] = [False, True, False]
+                    spliced_count += 1
+                    continue
+
+        out.append(st)
+        is_mark.append(False)
+
+    return out, spliced_count
+
+
 def strokes_mm_to_record(
     word: str,
     strokes_mm: list[np.ndarray],
@@ -121,6 +220,7 @@ def strokes_mm_to_record(
     step_mm: float = 0.45,
     smooth_passes: int = 1,
     max_seq_len: int = 500,
+    inline_diacritics: bool = True,
 ) -> tuple[dict | None, str | None]:
     """
     Convert baseline-relative mm strokes (x left->right, y positive ABOVE baseline)
@@ -143,6 +243,10 @@ def strokes_mm_to_record(
 
     if not clean_strokes:
         return None, "empty_strokes"
+
+    diacritics_spliced = 0
+    if inline_diacritics and len(clean_strokes) >= 2:
+        clean_strokes, diacritics_spliced = _inline_delayed_diacritics(clean_strokes)
 
     all_pts = np.vstack(clean_strokes)
     x_min = float(all_pts[:, 0].min())
@@ -186,6 +290,7 @@ def strokes_mm_to_record(
         "source": source,
         "strokes": seq,
         "n_strokes": len(shifted),
+        "diacritics_spliced": diacritics_spliced,
         "bbox_mm": {
             "width": round(width_mm, 3),
             "ascent": round(ascent_mm, 3),
@@ -226,6 +331,44 @@ SINGLE_CHAR_ROW_MAP: dict[str, list[str | None]] = {
     "page5.png": ["u", "u", "v", "v", "w", "w", "x", "x", "y", "z"],
 }
 
+# Pure-descender drill rows have NO normal baseline bottoms, so their ink-fitted
+# green line sits 5-8mm too low (on the tips of tails). Extrapolate their true
+# printed baseline from the clean non-descender rows on the same page!
+_DESCENDER_ONLY_LETTERS = frozenset({"f", "g", "j", "p", "q", "y", "z"})
+
+
+def _fix_single_char_descender_frames(
+    frames_by_row: dict[int, BaselineFrame],
+    row_map: list[str | None],
+    px_per_mm: float,
+) -> dict[int, BaselineFrame]:
+    """Replace descender-only row baselines on page1-5 with the exact linear grid
+    fitted through the clean non-descender rows on that same page."""
+    anchors = [
+        (idx, frames_by_row[idx])
+        for idx, ch in enumerate(row_map)
+        if idx in frames_by_row and ch is not None and ch not in _DESCENDER_ONLY_LETTERS
+    ]
+    if len(anchors) < 2:
+        return frames_by_row
+
+    x_mid = float(np.median([f.x_ref for _, f in anchors]))
+    slope_med = float(np.median([f.slope for _, f in anchors]))
+    xs = np.array([idx for idx, _ in anchors], dtype=float)
+    ys = np.array([float(f.line_y(x_mid)) for _, f in anchors], dtype=float)
+    pitch, intercept = np.polyfit(xs, ys, 1)
+
+    fixed = dict(frames_by_row)
+    for idx, ch in enumerate(row_map):
+        if ch in _DESCENDER_ONLY_LETTERS:
+            fixed[idx] = BaselineFrame(
+                baseline_y=float(intercept + pitch * idx),
+                slope=slope_med,
+                x_ref=x_mid,
+                px_per_mm=px_per_mm,
+            )
+    return fixed
+
 
 def _only_narrow_flag(rec: WordRecord) -> bool:
     """True if a 1-character record's ONLY flag(s) are 'too narrow' (< 3 mm word threshold)."""
@@ -251,6 +394,7 @@ def build_scan_records(
     step_mm: float,
     max_seq_len: int,
     force_reorder: bool = False,
+    inline_diacritics: bool = True,
 ) -> tuple[list[dict], dict]:
     pages = sorted(
         (p for p in scans_dir.iterdir() if p.suffix.lower() in {".png", ".jpg", ".jpeg"}),
@@ -260,7 +404,7 @@ def build_scan_records(
         raise FileNotFoundError(f"No scan images found in {scans_dir}")
 
     cache_dir.mkdir(parents=True, exist_ok=True)
-    model_tag = f"{model_path.stem}_{decode_mode}_b{beam}_v2"
+    model_tag = f"{model_path.stem}_{decode_mode}_b{beam}_v3"
     model = None
     pipeline = PagePipeline()
 
@@ -273,11 +417,19 @@ def build_scan_records(
     t_all = time.time()
 
     for pi, page_path in enumerate(pages, 1):
+        txt_path = page_path.with_suffix(".txt")
+        txt_mtime = txt_path.stat().st_mtime if txt_path.exists() else 0.0
         cache_file = cache_dir / f"{page_path.stem}__{model_tag}.json"
         cached_items = None
         if cache_file.exists() and not force_reorder:
             try:
-                cached_items = json.loads(cache_file.read_text(encoding="utf-8"))
+                loaded = json.loads(cache_file.read_text(encoding="utf-8"))
+                # Invalidate automatically if the .txt wordlist was edited or page was previously skipped
+                if (
+                    loaded.get("status") == "ok"
+                    and abs(float(loaded.get("txt_mtime", -1.0)) - txt_mtime) < 1e-3
+                ):
+                    cached_items = loaded
             except Exception:
                 cached_items = None
 
@@ -313,8 +465,6 @@ def build_scan_records(
                     and (not r.flagged or (len(r.label) == 1 and _only_narrow_flag(r)))
                 ]
             if not clean_recs:
-                # Save empty marker so we don't re-process mismatched pages next run
-                cache_file.write_text(json.dumps({"status": "skipped_mismatch", "words": []}), encoding="utf-8")
                 pages_skipped_mismatch += 1
                 print(f"  [{pi:2d}/{len(pages)}] {page_path.name:<11} skipped (label mismatch / flagged)")
                 continue
@@ -329,6 +479,8 @@ def build_scan_records(
                 row.row_index: BaselineFrame.from_row(row, px_per_mm)
                 for row in page_res.rows if row.baseline_y is not None
             }
+            if row_map is not None:
+                frames_by_row = _fix_single_char_descender_frames(frames_by_row, row_map, px_per_mm)
 
             page_words = []
             for rec in clean_recs:
@@ -358,7 +510,12 @@ def build_scan_records(
                         for st in strokes_mm
                     ],
                 })
-            cached_items = {"status": "ok", "page": page_path.name, "words": page_words}
+            cached_items = {
+                "status": "ok",
+                "page": page_path.name,
+                "txt_mtime": txt_mtime,
+                "words": page_words,
+            }
             cache_file.write_text(json.dumps(cached_items), encoding="utf-8")
             dt = time.time() - t0
             src_tag = f"ordered in {dt:.1f}s"
@@ -394,6 +551,7 @@ def build_scan_records(
                 step_mm=step_mm,
                 smooth_passes=2,
                 max_seq_len=max_seq_len,
+                inline_diacritics=inline_diacritics,
             )
             if err is not None:
                 drops[err] += 1
@@ -422,6 +580,7 @@ def build_tablet_records(
     step_mm: float,
     max_seq_len: int,
     lowercase_only: bool = False,
+    inline_diacritics: bool = True,
 ) -> tuple[list[dict], dict]:
     print(f"\n== Source 2: Paper-aligned Wacom tablet words ({raw_dir}) ==")
     words, load_issues = load_all(raw_dir)
@@ -466,6 +625,7 @@ def build_tablet_records(
             step_mm=step_mm,
             smooth_passes=0,   # tablet trajectories are already smooth
             max_seq_len=max_seq_len,
+            inline_diacritics=inline_diacritics,
         )
         if err is not None:
             drops[err] += 1
@@ -577,6 +737,7 @@ def main() -> None:
     ap.add_argument("--tablet-only", action="store_true", help="skip scanned pages")
     ap.add_argument("--lowercase-only", action="store_true", help="drop capitalized tablet words")
     ap.add_argument("--force-reorder", action="store_true", help="ignore per-page order cache")
+    ap.add_argument("--no-inline-diacritics", action="store_true", help="keep delayed i/j dots & t bars at end of word")
     args = ap.parse_args()
 
     device = pick_device(args.device)
@@ -599,6 +760,7 @@ def main() -> None:
             step_mm=args.step_mm,
             max_seq_len=args.max_seq_len,
             force_reorder=args.force_reorder,
+            inline_diacritics=not args.no_inline_diacritics,
         )
 
     if not args.scans_only:
@@ -607,6 +769,7 @@ def main() -> None:
             step_mm=args.step_mm,
             max_seq_len=args.max_seq_len,
             lowercase_only=args.lowercase_only,
+            inline_diacritics=not args.no_inline_diacritics,
         )
 
     all_records = deduplicate(scan_records + tablet_records)
@@ -646,6 +809,8 @@ def main() -> None:
         "seq_len_p50": round(float(np.percentile(seq_lens, 50)), 1),
         "seq_len_p90": round(float(np.percentile(seq_lens, 90)), 1),
         "seq_len_max": int(max(seq_lens)),
+        "inline_diacritics": not args.no_inline_diacritics,
+        "diacritics_spliced_total": sum(int(r.get("diacritics_spliced", 0)) for r in all_records),
         "scan_stats": scan_stats,
         "tablet_stats": tablet_stats,
     }

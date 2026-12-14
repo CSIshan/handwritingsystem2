@@ -51,8 +51,7 @@ thread
 week
 category
 note
-SKIP
-SKIP
+live
 large
 gallery
 table

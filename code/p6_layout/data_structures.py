@@ -28,6 +28,7 @@ class LayoutConfig:
     default_ascent:   float = 6.0     # mm above baseline (cap height)
     default_descent:  float = 2.0     # mm below baseline (descender)
     leading:          float = 3.0     # mm extra gap between lines
+    line_pitch:       Optional[float] = None  # fixed baseline-to-baseline pitch (mm); None = dynamic
 
     # Word spacing
     inter_word_gap:   float = 3.0     # mm between words

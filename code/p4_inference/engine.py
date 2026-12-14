@@ -41,10 +41,12 @@ class InferenceEngine:
     BBoxes:   cached    — expected size is stable, no need to recompute.
     """
 
-    def __init__(self, model, vocab: Dict[str, int], device):
+    def __init__(self, model, vocab: Dict[str, int], device, verifier=None, verifier_vocab: Optional[Dict[str, int]] = None):
         self._model = model
         self._vocab = vocab
         self._device = device
+        self._verifier = verifier
+        self._verifier_vocab = verifier_vocab or vocab
         self._unk_id = vocab.get("<UNK>", 1)
         self._coord_scale = float(getattr(getattr(model, "cfg", None), "coord_scale", 1.0)) or 1.0
         self._bbox_cache: Dict[str, Tuple[float, float, float]] = {}
@@ -60,6 +62,7 @@ class InferenceEngine:
         checkpoint_path: str,
         device_str:      str = "auto",
         strict:          bool = True,
+        verifier_path:   Optional[str] = "auto",
     ) -> "InferenceEngine":
         """
         Load engine from a training checkpoint.
@@ -67,6 +70,8 @@ class InferenceEngine:
         checkpoint_path: path to checkpoint_best.pt or any checkpoint
         device_str:      "auto" | "cuda" | "mps" | "cpu"
         strict:          whether to enforce exact weight matching
+        verifier_path:   "auto" (load verifier_best.pt next to checkpoint if present),
+                         explicit path, or None / "none" to disable CTC verifier.
         """
         import torch
         from p3_training.model import HandwritingModel
@@ -79,8 +84,10 @@ class InferenceEngine:
         # Load checkpoint onto CPU first — portable across CUDA / MPS / CPU
         ckpt = torch.load(str(checkpoint_path), map_location="cpu", weights_only=False)
 
-        # Reconstruct config from saved values
-        saved_cfg = ckpt.get("config", {})
+        # Reconstruct config from saved values (Run 1 checkpoints predate `use_abs_y`)
+        saved_cfg = dict(ckpt.get("config", {}))
+        if "use_abs_y" not in saved_cfg:
+            saved_cfg["use_abs_y"] = False
         cfg = TrainConfig(**{
             k: v for k, v in saved_cfg.items()
             if k in TrainConfig.__dataclass_fields__
@@ -108,13 +115,31 @@ class InferenceEngine:
         model.to(device)
         model.eval()
 
+        # Optionally load Stroke-to-Text CTC verifier for Best-of-N quality filtering
+        verifier = None
+        verifier_vocab = None
+        v_path: Optional[Path] = None
+        if verifier_path == "auto":
+            cand = checkpoint_path.parent / "verifier_best.pt"
+            if cand.exists():
+                v_path = cand
+        elif verifier_path and str(verifier_path).lower() != "none":
+            v_path = Path(verifier_path)
+            if not v_path.exists():
+                raise FileNotFoundError(f"Verifier checkpoint not found: {v_path}")
+
+        if v_path is not None:
+            from p3_training.verifier import load_verifier
+            verifier, verifier_vocab = load_verifier(v_path, device=device)
+            log.info(f"Loaded CTC verifier from {v_path.name}")
+
         epoch = ckpt.get("epoch", "?")
         log.info(
             f"Loaded checkpoint (epoch {epoch}) "
             f"from {checkpoint_path.name}"
         )
 
-        return cls(model, vocab, device)
+        return cls(model, vocab, device, verifier=verifier, verifier_vocab=verifier_vocab)
 
     @staticmethod
     def _resolve_device(device_str: str):
@@ -182,6 +207,79 @@ class InferenceEngine:
                 s.x = round(s.x - x_min, 4)
 
         return strokes
+
+    def generate_best(
+        self,
+        word:         str,
+        temperature:  float = 0.35,
+        n_candidates: int   = 4,
+        max_steps:    int   = 500,
+    ) -> List[StrokePoint]:
+        """
+        Best-of-N rejection sampling: generate `n_candidates` draws and pick the
+        cleanest one (stopped naturally, sane points/char and width/char, no wild spikes).
+        Eliminates occasional stalled squiggles at low temp or outlier jumps.
+        """
+        n = max(1, int(n_candidates))
+        if n == 1:
+            return self.generate(word, temperature=temperature, max_steps=max_steps)
+
+        n_chars = max(1, len(word))
+        best_strokes: List[StrokePoint] = []
+        best_penalty = float("inf")
+
+        for _ in range(n):
+            st = self.generate(word, temperature=temperature, max_steps=max_steps)
+            if not st:
+                continue
+            penalty = 0.0
+            # Heavy penalty if model failed to stop before max_steps
+            if len(st) >= max_steps - 1:
+                penalty += 100.0
+            # Points per character sanity (normal cursive at 0.45mm step is ~10-28 pts/char)
+            ppc = len(st) / n_chars
+            if ppc < 5.0:
+                penalty += (5.0 - ppc) * 6.0
+            elif ppc > 32.0:
+                penalty += (ppc - 32.0) * 1.5
+            # Width per character sanity (normal cursive is ~2.0-5.5 mm/char)
+            xs = [p.x for p in st]
+            ys = [p.y for p in st]
+            w_mm = max(xs) - min(xs)
+            wpc = w_mm / n_chars
+            if wpc < 1.4:
+                penalty += (1.4 - wpc) * 15.0
+            elif wpc > 6.5:
+                penalty += (wpc - 6.5) * 4.0
+            # Vertical explosion guard
+            ascent = max(0.0, max(ys))
+            descent = max(0.0, -min(ys))
+            if ascent > 16.0:
+                penalty += (ascent - 16.0) * 5.0
+            if descent > 12.0:
+                penalty += (descent - 12.0) * 5.0
+            # Mild preference for natural stroke-length near ~17 pts/char
+            penalty += abs(ppc - 17.0) * 0.05
+
+            # If a trained Stroke-to-Text CTC verifier is loaded, score real spelling legibility
+            ctc_nll = None
+            if self._verifier is not None and penalty < 80.0:
+                from p3_training.verifier import stroke_points_to_deltas
+                ctc_nll = self._verifier.score_deltas(
+                    stroke_points_to_deltas(st), word, self._verifier_vocab, self._device
+                )
+                penalty += 10.0 * ctc_nll
+
+            if penalty < best_penalty:
+                best_penalty = penalty
+                best_strokes = st
+                if self._verifier is not None:
+                    if ctc_nll is not None and ctc_nll < 0.08 and (penalty - 10.0 * ctc_nll) < 0.5:
+                        break
+                elif penalty < 0.4:
+                    break   # already spotless — no need to burn extra draws
+
+        return best_strokes
 
     def generate_batch(
         self,

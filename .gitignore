@@ -28,5 +28,8 @@ dataset/training/
 dataset/verified/
 dataset/model/*
 !dataset/model/checkpoint_best_slim.pt
+!dataset/model/verifier_best.pt
 !dataset/model/vocab.json
 !dataset/model/training_log.json
+dataset/output_*/
+code/firmware/grbl-servo/

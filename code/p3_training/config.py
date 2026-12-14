@@ -18,6 +18,7 @@ class TrainConfig:
     mdn_components: int   = 20      # Gaussian mixture components
     attn_components: int  = 10      # Graves Gaussian window attention components
     use_attention:  bool  = True    # monotonic character attention (Graves 2013)
+    use_abs_y:      bool  = True    # feed cumulative height above baseline (prevents drift)
     dropout:        float = 0.15
 
     # ── Loss & coordinate scaling ─────────────────────────────────────────────

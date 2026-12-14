@@ -73,6 +73,11 @@ class LayoutEngine:
         )
         pages.append(current_page)
 
+        def _next_line_step() -> float:
+            if cfg.line_pitch is not None:
+                return float(cfg.line_pitch)
+            return current_line.line_height + cfg.leading
+
         def finish_line():
             """Commit current line to page, prepare next line."""
             nonlocal current_line, cur_x, cur_baseline, line_idx, indent_next
@@ -81,7 +86,7 @@ class LayoutEngine:
                 current_page.add_line(current_line)
 
             line_idx   += 1
-            cur_baseline += current_line.line_height + cfg.leading
+            cur_baseline += _next_line_step()
             cur_x        = cfg.margin_left
             if indent_next:
                 cur_x      += cfg.indent
@@ -120,7 +125,7 @@ class LayoutEngine:
 
         def page_overflows() -> bool:
             """True if adding another line would exceed bottom margin."""
-            next_baseline = cur_baseline + current_line.line_height + cfg.leading
+            next_baseline = cur_baseline + _next_line_step()
             return next_baseline + cfg.default_descent > (
                 cfg.page_height - cfg.margin_bottom
             )
@@ -200,8 +205,12 @@ class LayoutEngine:
                     finish_page()
                 else:
                     finish_line()
-                    # Extra paragraph gap
-                    para_gap = current_line.line_height * (cfg.paragraph_gap - 1.0)
+                    # Extra paragraph gap (snap to whole ruled lines when line_pitch is fixed)
+                    if cfg.line_pitch is not None:
+                        extra_lines = int(max(0.0, cfg.paragraph_gap - 1.0) + 0.5)
+                        para_gap = extra_lines * float(cfg.line_pitch)
+                    else:
+                        para_gap = current_line.line_height * (cfg.paragraph_gap - 1.0)
                     cur_baseline += para_gap
                     current_line.baseline_y = cur_baseline
                 continue
